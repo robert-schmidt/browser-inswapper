@@ -9,4 +9,5 @@ Put the model files here to run the demo; they're git-ignored. Check each file a
 | `inswapper_128.onnx` | `a290273ed497312095dac48cdef20feec9d5208298223dd01288ab202b54bea7` |
 | `w600k_r50.onnx` (from InsightFace `buffalo_l`) | `4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43` |
 | `face_landmarker.task` (MediaPipe, Apache-2.0) | `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff` |
+| `hyperswap_1a_256.onnx` (FaceFusion, ResearchRAIL: research use only; only for the demo's HyperSwap choice) | `c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add` |
 | `selfie_multiclass_256x256.tflite` (MediaPipe, Apache-2.0; without it the demo runs with hands painted over) | `c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0` |

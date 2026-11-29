@@ -91,6 +91,10 @@
   <div class="row">
     <button id="camera">Use my camera</button>
     <button id="sample">Use the sample video</button>
+    <select id="model" aria-label="Swap model" title="HyperSwap (FaceFusion) draws the face at 256 px instead of 128: sharper close up. Its licence allows research use only.">
+      <option value="inswapper">Standard model (128 px)</option>
+      <option value="hyperswap">HyperSwap (256 px, sharper)</option>
+    </select>
     <select id="backend" aria-label="Run on">
       <option value="auto">Fastest for this device</option>
       <option value="webgpu" data-label="GPU (WebGPU)">GPU (WebGPU)</option>
