@@ -186,6 +186,61 @@ test('mesh: the eye openings are filled from the iris centre, the mouth across t
   assert.equal(mouth.skin, without.triangles.length / 3);
 });
 
+test('occlusion mask: the swap shows on background, hair and face skin, not on body skin, clothes or other', async () => {
+  const { IN_FRONT, maskBytes } = await import('./occlusion.ts');
+  // One pixel that is wholly each class, then half face skin and half body skin, then 0.4 hair with 0.6 in front.
+  const cls = Array.from({ length: 6 }, (_, c) => Float32Array.from({ length: 8 }, (_, i) => (i === c ? 1 : 0)));
+  cls[3][6] = 0.5; cls[2][6] = 0.5; cls[1][7] = 0.4; cls[4][7] = 0.3; cls[5][7] = 0.2; cls[2][7] = 0.1;
+  assert.deepEqual([...maskBytes(IN_FRONT.map((c) => cls[c]))], [255, 255, 0, 255, 0, 0, 127, 101]);
+});
+
+test('occlusion mask: used while recent, dropped once too old; made as often as the segmenter keeps up', async () => {
+  const { MASK_MAX_AGE_MS, maskFresh, segmentDue } = await import('./occlusion.ts');
+  assert.equal(maskFresh(1000, 1000), true);
+  assert.equal(maskFresh(1000, 1000 + MASK_MAX_AGE_MS), true);
+  assert.equal(maskFresh(1000, 1001 + MASK_MAX_AGE_MS), false);
+  assert.equal(segmentDue(1033, 1000, 10), true);   // twice 10 ms is under one 33 ms frame: every frame
+  assert.equal(segmentDue(1033, 1000, 60), false);  // twice 60 ms: wait
+  assert.equal(segmentDue(1120, 1000, 60), true);
+  assert.equal(segmentDue(1124, 1000, 300), false); // slow segmenter: no more than 125 ms apart
+  assert.equal(segmentDue(1125, 1000, 300), true);
+});
+
+test('occlusion mask: moves with the head from where it was made', async () => {
+  const { maskRide } = await import('./occlusion.ts');
+  const { apply } = await import('./geometry.ts');
+  const then: [number, number][] = [[100, 100], [160, 100], [130, 130], [110, 160], [150, 160]];
+  // Since the mask (made at 1000), the head went 30 px right and 12 px down.
+  const keys = new Map([[1000, then], [1066, then.map(([x, y]) => [x + 30, y + 12] as [number, number])]]);
+  const [x, y] = apply(maskRide(keys, 1066, 1000), [230, 212]); // a pixel of this frame: where was it in the mask's frame?
+  assert.ok(Math.abs(x - 200) < 1e-6 && Math.abs(y - 200) < 1e-6);
+  assert.deepEqual(maskRide(keys, 1066, 999), [1, 0, 0, 0, 1, 0]); // no face tracked on the mask's frame: the mask stays put
+});
+
+test('video: a face the tracker loses for a few frames keeps its track; one gone for longer starts anew', async () => {
+  const { followFaces } = await import('./video.ts');
+  let ids = 0, tracks: { id: number; cx: number; cy: number; size: number; seenAt: number }[] = [];
+  const frame = (ts: number, found: { cx: number; cy: number; size: number }[]) => {
+    const r = followFaces(tracks, found, ts, () => ({ id: ids++, cx: 0, cy: 0, size: 0, seenAt: ts }));
+    tracks = [...r.hit, ...r.held];
+    return r;
+  };
+  const face = { cx: 100, cy: 100, size: 80 };
+  assert.equal(frame(0, [face]).hit[0].id, 0);
+  assert.deepEqual(frame(33, []).held.map((t) => t.id), [0]);              // lost: held where it was
+  assert.equal(frame(66, [{ ...face, cx: 110 }]).hit[0].id, 0);            // back nearby: the same face
+  assert.equal(frame(100, [{ ...face, cx: 400 }, { ...face, cx: 112 }]).hit[1].id, 0); // a second face elsewhere is another track
+  for (const ts of [133, 166, 200, 233, 266]) frame(ts, []);
+  assert.equal(tracks.length, 2);                                          // 166 ms after both were last seen: still held
+  assert.equal(frame(300, []).held.length, 0);                             // 200 ms: gone
+  assert.equal(frame(333, [face]).hit[0].id, 2);                           // a face there now is a new one
+  // Someone passes in front of face 2: their face is found next to where it was. Face 2 isn't held over theirs.
+  assert.deepEqual(frame(366, [{ ...face, cx: 160 }]).held, []);
+  // Two free tracks in reach: the nearer one is taken, whatever the list order.
+  tracks = [{ id: 7, cx: 100, cy: 100, size: 80, seenAt: 400 }, { id: 8, cx: 140, cy: 100, size: 80, seenAt: 400 }];
+  assert.equal(frame(433, [{ ...face, cx: 138 }]).hit[0].id, 8);
+});
+
 test('models download into one buffer, with or without a length header', async () => {
   const { loadModel } = await import('./models.ts');
   const data = Uint8Array.from({ length: 100_000 }, (_, i) => i % 251);
@@ -196,4 +251,24 @@ test('models download into one buffer, with or without a length header', async (
     }), { headers: length ? { 'content-length': length } : {} });
     try { assert.deepEqual(new Uint8Array(await loadModel('m', { url: 'x' })), data); } finally { globalThis.fetch = real; }
   }
+});
+
+test('models: a web page is not a model; a cached copy saved for another fingerprint is not used', async () => {
+  const { loadModel } = await import('./models.ts');
+  const { createHash } = await import('node:crypto');
+  const g = globalThis as { fetch: unknown; caches?: unknown }, real = { fetch: g.fetch, caches: g.caches };
+  const bytes = new Uint8Array([1, 2, 3]), sha256 = createHash('sha256').update(bytes).digest('hex');
+  let saved: Response | undefined, fetched = 0;
+  try {
+    g.fetch = async () => new Response('<!doctype html>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    await assert.rejects(loadModel('m', { url: 'x' }), /web page/);
+    // Like Cache Storage, this cache finds an entry whatever the #fragment of the key.
+    g.caches = { open: async () => ({ match: async () => saved?.clone(), put: async (_key: string, r: Response) => { saved = r; } }) };
+    g.fetch = async () => { fetched++; return new Response(bytes); };
+    await loadModel('m', { url: 'x', sha256 });
+    assert.deepEqual(new Uint8Array(await loadModel('m', { url: 'x', sha256 })), bytes);
+    assert.equal(fetched, 1); // the second time from the cache
+    await assert.rejects(loadModel('m', { url: 'x', sha256: 'f'.repeat(64) }), /fingerprint/); // downloaded and checked, not taken from the cache
+    assert.equal(fetched, 2);
+  } finally { g.fetch = real.fetch; g.caches = real.caches; }
 });

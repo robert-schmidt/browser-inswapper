@@ -73,7 +73,7 @@ async function ensureEngine() {
         progress.max = p.total || 1; progress.value = p.loaded;
         status.textContent = p.loaded < p.total || !swap ? `Loading ${p.model}… ${Math.round(p.loaded / 1e6)} MB` : `Ready on ${swap.backend.toUpperCase()}`;
       },
-      onStats: (s) => { stats = s; status.textContent = `${s.backend.toUpperCase()}: ${Math.round(s.fps)} fps, ${Math.round(1000 / Math.max(s.inferMs, 1))} swaps/s (${Math.round(s.inferMs)} ms), ${s.latencyMs} ms latency`; },
+      onStats: (s) => { stats = s; status.textContent = `${s.backend.toUpperCase()}: ${Math.round(s.fps)} fps, ${Math.round(1000 / Math.max(s.inferMs, 1))} swaps/s (${Math.round(s.inferMs)} ms), ${s.latencyMs} ms latency${s.maskAgeMs === null ? '' : `, occlusion mask ${s.maskAgeMs} ms behind`}`; },
       onLog: (m) => { logs.push(m); console.info('[faceswap]', m); },
     });
   } catch (err) {

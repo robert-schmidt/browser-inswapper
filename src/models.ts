@@ -47,15 +47,20 @@ async function sha256(buf: ArrayBuffer) {
 /** Returns the model bytes: from the cache when present (and matching), otherwise downloaded and cached. */
 export async function loadModel(name: string, spec: ModelSpec, onProgress?: (p: Progress) => void, signal?: AbortSignal): Promise<ArrayBuffer> {
   const cache = typeof caches !== 'undefined' ? await caches.open(CACHE).catch(() => null) : null;
-  const key = spec.sha256 ? `${spec.url}#${spec.sha256}` : spec.url;
+  const key = spec.url;
   const hit = await cache?.match(key);
-  if (hit) {
+  // One entry per URL (Cache Storage ignores a #fragment, so the url#fingerprint keys earlier versions used
+  // never told fingerprints apart): the fingerprint it was checked against is kept in a header. ponytail: an entry without the header (saved by an earlier
+  // version, or for a spec without a fingerprint) is trusted as it is; hash it here if that ever bites.
+  if (hit && (!spec.sha256 || (hit.headers.get('x-sha256') ?? spec.sha256) === spec.sha256)) {
     const buf = await hit.arrayBuffer();
     onProgress?.({ model: name, loaded: buf.byteLength, total: buf.byteLength });
     return buf;
   }
   const res = await fetch(spec.url, { signal, credentials: 'omit' });
   if (!res.ok || !res.body) throw new Error(`Couldn’t download ${name} (${res.status}).`);
+  // A host that answers every path with its app's page says 200 for a missing file.
+  if (res.headers.get('content-type')?.startsWith('text/html')) throw new Error(`Couldn’t download ${name}: ${spec.url} answers with a web page, not a model.`);
   const total = Number(res.headers.get('content-length')) || spec.bytes || 0;
   // Into one buffer as it arrives, not chunks plus a joined copy plus a copy for the cache: phones kill a tab
   // that holds three copies of a 280 MB model at once (it looks like the page reloading by itself).
@@ -76,7 +81,7 @@ export async function loadModel(name: string, spec: ModelSpec, onProgress?: (p: 
   if (loaded < bytes.byteLength) bytes = bytes.slice(0, loaded);
   if (spec.sha256 && (await sha256(bytes.buffer)) !== spec.sha256) throw new Error(`${name} didn’t match its fingerprint; not used.`);
   // Awaited before returning: the caller hands the buffer to a worker, which empties it here.
-  await cache?.put(key, new Response(bytes, { headers: { 'content-type': 'application/octet-stream' } })).catch(() => {});
+  await cache?.put(key, new Response(bytes, { headers: { 'content-type': 'application/octet-stream', ...(spec.sha256 && { 'x-sha256': spec.sha256 }) } })).catch(() => {});
   return bytes.buffer;
 }
 

@@ -40,10 +40,12 @@ export function candidates(c: Capabilities): Backend[] {
   return list;
 }
 
-/** Which swap model suits a backend: fp16 halves the download where the GPU computes in half precision. */
+/**
+ * Which swap model suits a backend: fp16 halves the download where the GPU computes in half precision. Not on
+ * WebNN: on an M2 Max (Chrome 158) it ran fp32 in 32 ms and fp16 in 110 ms, slower than WebGPU's 88 ms.
+ */
 export function swapperPrecision(backend: Backend, c: Capabilities): 'fp16' | 'fp32' {
   if (backend === 'webgpu') return c.webgpu.f16 ? 'fp16' : 'fp32';
-  if (backend === 'webnn') return 'fp16';
   return 'fp32';
 }
 
@@ -69,6 +71,9 @@ export function rememberedBackend(c: Capabilities): Backend | null {
     const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as { backend?: string; device?: string } | null;
     return v?.device === deviceKey(c) && (v.backend === 'webgpu' || v.backend === 'webnn' || v.backend === 'wasm') ? v.backend : null;
   } catch { return null; }
+}
+export function forgetBackend() {
+  try { localStorage.removeItem(KEY); } catch { /* private mode */ }
 }
 export function rememberBackend(b: Backend, c: Capabilities) {
   try { localStorage.setItem(KEY, JSON.stringify({ backend: b, device: deviceKey(c) })); } catch { /* private mode */ }

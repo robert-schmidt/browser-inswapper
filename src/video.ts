@@ -5,6 +5,7 @@
 
 import { FaceFilter } from './filters.ts';
 import { FACE_OVAL } from './geometry.ts';
+import { HOLD_MS } from './occlusion.ts';
 import type { FaceMask, IdentityView } from './protocol.ts';
 import type { FoundFace } from './index.ts';
 
@@ -67,6 +68,28 @@ const bounds = (lm: Float32Array, w: number, h: number) => {
   for (const i of FACE_OVAL) { x0 = Math.min(x0, lm[i * 3] * w); x1 = Math.max(x1, lm[i * 3] * w); y0 = Math.min(y0, lm[i * 3 + 1] * h); y1 = Math.max(y1, lm[i * 3 + 1] * h); }
   return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, size: Math.max(x1 - x0, y1 - y0) };
 };
+
+type Spot = { cx: number; cy: number; size: number };
+
+/**
+ * Follows faces from frame to frame, so smoothing and identity carry over: each face found (`hit`, in the same
+ * order) takes the nearest track still free within 0.6 of its size, or starts one. A track with no face this
+ * frame is `held` for HOLD_MS: the tracker loses a face for a frame or two when a hand passes over it, and the
+ * swap stays where it was, as in the live swap, instead of the original face flashing through. Not when a face
+ * is found near it: that's the same face having moved fast, or someone in front of it (whose face it'd cover).
+ * ponytail: a face that really left (a cut, a head leaving the picture) is swapped where it was for those
+ * 200 ms too; look a few frames ahead to tell the two apart if that shows in exported clips.
+ */
+export function followFaces<T extends Spot & { seenAt: number }>(tracks: T[], found: Spot[], ts: number, start: () => T) {
+  const hit: T[] = [];
+  const away = (x: Spot, b: Spot) => Math.hypot(x.cx - b.cx, x.cy - b.cy) / x.size;
+  for (const b of found) {
+    let t: T | undefined;
+    for (const x of tracks) if (!hit.includes(x) && away(x, b) < 0.6 && (!t || away(x, b) < away(t, b))) t = x;
+    hit.push(Object.assign(t ?? start(), b, { seenAt: ts }));
+  }
+  return { hit, held: tracks.filter((x) => !hit.includes(x) && ts - x.seenAt < HOLD_MS && found.every((b) => away(x, b) >= 1.5)) };
+}
 
 async function open(file: Blob) {
   const mb = await import('mediabunny');
@@ -132,7 +155,8 @@ export async function swapVideo(engine: VideoEngine, file: Blob, opts: SwapVideo
   const map = opts.map ? Object.fromEntries(Object.entries(opts.map).map(([k, v]) => [k, v instanceof Float32Array ? [{ embedding: v, yaw: 0 }] : v])) as Record<number, IdentityView[] | null> : null;
   const tracker = await engine.tracker();
   const occlusion = engine.occlusion();
-  type Track = { id: number; cx: number; cy: number; size: number; yaw: number | null; filter: FaceFilter; person: number | null; checkedAt: number };
+  // `points`: where the face was last drawn (pixels), null while it isn't being swapped.
+  type Track = Spot & { id: number; seenAt: number; yaw: number | null; filter: FaceFilter; person: number | null; checkedAt: number; points: Float32Array | null };
   let tracks: Track[] = [], nextTrack = 0, frames = 0, lastTs = -1;
   const canvas = new OffscreenCanvas(2, 2), ctx = canvas.getContext('2d')!;
   try {
@@ -153,17 +177,14 @@ export async function swapVideo(engine: VideoEngine, file: Blob, opts: SwapVideo
           const bitmap = await createImageBitmap(frame);
           frame.close();
 
-          // Follow each face from frame to frame (nearest centre), so smoothing and identity carry over.
-          const next: { t: Track; lm: Float32Array }[] = [];
-          for (const { lm, yaw } of found) {
-            const b = bounds(lm, w, h);
-            let t = tracks.find((x) => !next.some((n) => n.t === x) && Math.hypot(x.cx - b.cx, x.cy - b.cy) < x.size * 0.6);
-            t ??= { id: nextTrack++, cx: 0, cy: 0, size: 0, yaw: null, filter: new FaceFilter(), person: null, checkedAt: -RECHECK_FRAMES };
-            Object.assign(t, b);
+          const { hit, held } = followFaces(tracks, found.map(({ lm }) => bounds(lm, w, h)), ts,
+            (): Track => ({ id: nextTrack++, cx: 0, cy: 0, size: 0, seenAt: ts, yaw: null, filter: new FaceFilter(), person: null, checkedAt: -RECHECK_FRAMES, points: null }));
+          const next = hit.map((t, i) => {
+            const { lm, yaw } = found[i];
             t.yaw = t.yaw === null ? yaw : t.yaw + (yaw - t.yaw) * YAW_FOLLOW;
-            next.push({ t, lm });
-          }
-          tracks = next.map((n) => n.t);
+            return { t, lm };
+          });
+          tracks = [...hit, ...held];
 
           // Who is who, when people are mapped to different faces (or left as they are).
           if (map) {
@@ -178,12 +199,15 @@ export async function swapVideo(engine: VideoEngine, file: Blob, opts: SwapVideo
             }
           }
           const target = (t: Track) => (map ? (t.person === null ? null : map[t.person] ?? null) : undefined);
-          const faces = next.filter(({ t }) => target(t) !== null).map(({ t, lm }) => {
+          for (const { t, lm } of next) {
+            if (target(t) === null) { t.points = null; continue; }
             const raw = new Array<number>((lm.length / 3) * 2);
             for (let i = 0; i < raw.length / 2; i++) { raw[i * 2] = lm[i * 3] * w; raw[i * 2 + 1] = lm[i * 3 + 1] * h; }
-            const identity = target(t)?.map((v) => ({ embedding: v.embedding.slice(), yaw: v.yaw }));
-            return { key: `video-${t.id}`, points: Float32Array.from(t.filter.filter(raw, ts)), yaw: t.yaw!, identity };
-          });
+            t.points = Float32Array.from(t.filter.filter(raw, ts));
+          }
+          // Found faces where they are, held ones where they were (copies: the worker takes what it's sent).
+          const faces = tracks.filter((t) => t.points && target(t) !== null).map((t) =>
+            ({ key: `video-${t.id}`, points: t.points!.slice(), yaw: t.yaw!, identity: target(t)?.map((v) => ({ embedding: v.embedding.slice(), yaw: v.yaw })) }));
           const mask = occlusion && faces.length
             ? await occlusion.mask(await createImageBitmap(bitmap, { resizeWidth: 256, resizeHeight: Math.max(16, Math.round((256 * h) / w)), resizeQuality: 'low' }), ts)
             : null;

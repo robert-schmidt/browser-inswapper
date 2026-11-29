@@ -9,7 +9,8 @@ import { Compositor } from './compositor.ts';
 import { visibility, type Mesh } from './mesh.ts';
 import { candidates, sessionOptions, type Backend, type Capabilities } from './backend.ts';
 import { FaceFilter } from './filters.ts';
-import { FACE_OVAL, apply, invert, keyPoints, similarity, template, toCanvas, type Affine } from './geometry.ts';
+import { FACE_OVAL, apply, invert, keyPoints, similarity, template, toCanvas, type Affine, type Point } from './geometry.ts';
+import { HOLD_MS, MASK_MAX_AGE_MS, maskFresh, maskRide } from './occlusion.ts';
 import { blendLatents, extractEmap, identityLatent, latentAt, type PoseLatent } from './onnx-emap.ts';
 import type { FaceMask, IdentityView, ToMain, ToWorker } from './protocol.ts';
 
@@ -31,8 +32,7 @@ let emap: Float32Array;
 let latentFrom: PoseLatent[] | null = null;
 let latentTo: PoseLatent[] | null = null;
 let liveYaw = 0; // the live face's head turn, smoothed
-let lastLive: { points: Float32Array; ts: number } | null = null; // the face's last tracked position
-const HOLD_MS = 200; // how long a lost face stays where it was (longer: a face that left lingers)
+let lastLive: { points: Float32Array; ts: number } | null = null; // the face's last tracked position (kept for HOLD_MS)
 let morphStart = 0, morphMs = 0;
 let strengthFrom = 0, strengthTo = 0, strengthStart = 0, strengthMs = 0;
 
@@ -43,7 +43,9 @@ const colorShifts = new Map<string, number[]>(); // per face (live: 'live'; vide
 let compositor: Compositor;
 let stillCompositor: Compositor | null = null; // video files: separate, so a running camera swap is untouched
 let mesh: Mesh;
-let latestMask: FaceMask | null = null; // from the occlusion worker, a frame or two behind
+let latestMask: FaceMask | null = null; // from the occlusion worker, a few frames behind; unused once it's too old
+let maskAge = 0, maskFrames = 0; // for the stats: how old the mask was on the frames drawn with one
+const keysAt = new Map<number, Point[]>(); // the face's key points by frame time, for as long as a mask is used (see maskRide)
 const face = new OffscreenCanvas(SIZE, SIZE);
 const faceCtx = face.getContext('2d')!;
 const crop = new OffscreenCanvas(SIZE, SIZE);
@@ -94,17 +96,21 @@ async function plainRunner(bytes: ArrayBuffer, b: Backend): Promise<Runner> {
 async function createSwapper(bytes: ArrayBuffer, order: Backend[]) {
   let best: { s: Runner; b: Backend; ms: number } | null = null;
   const target = new Float32Array(3 * SIZE * SIZE).fill(0.5), source = new Float32Array(512).fill(0.04);
+  // Timed only to choose between GPU backends: a single one (asked for, remembered, or all the device has) and
+  // the CPU (used only when no GPU works) have nothing to be compared with.
+  const compare = order.filter((b) => b !== 'wasm').length > 1;
   for (const b of order) {
     if (b === 'wasm' && best) break; // a working GPU always beats the CPU for this model
     try {
-      let t = performance.now();
+      const t = performance.now();
       const s = await plainRunner(bytes, b);
       await s.run(target, source); // first run compiles shaders
       post({ type: 'log', message: `${b}: ready in ${Math.round(performance.now() - t)} ms` });
-      t = performance.now();
-      for (let i = 0; i < 5; i++) await s.run(target, source);
-      const ms = (performance.now() - t) / 5;
-      post({ type: 'log', message: `${b}: ${ms.toFixed(1)} ms per swap` });
+      let ms = Infinity; // the fastest of five runs: one slow run (the GPU busy elsewhere) doesn't decide
+      if (compare && b !== 'wasm') {
+        for (let i = 0; i < 5; i++) { const t0 = performance.now(); await s.run(target, source); ms = Math.min(ms, performance.now() - t0); }
+        post({ type: 'log', message: `${b}: ${ms.toFixed(1)} ms per swap` });
+      }
       if (!best || ms < best.ms) { await best?.s.release(); best = { s, b, ms }; } else await s.release();
     } catch (err) {
       post({ type: 'log', message: `${b} unavailable: ${err instanceof Error ? err.message : err}` });
@@ -210,19 +216,20 @@ async function swapFace(original: ImageData, mask: Uint8ClampedArray, latent: Fl
 /**
  * Aligns and swaps a face already copied into `r` (`local`: its landmarks there): the swapped face and where each
  * landmark sits in it. `occlusion`: what's in front of the face in the frame (`w`×`h`), left out of the colour
- * match so a hand or sleeve doesn't tint the face.
+ * match so a hand or sleeve doesn't tint the face; `ride`: how the face has moved since that mask was made.
  */
-async function swapAt(r: Region, local: Float32Array, latent: Float32Array, key: string, occlusion: { mask: FaceMask; w: number; h: number } | null = null) {
+async function swapAt(r: Region, local: Float32Array, latent: Float32Array, key: string, occlusion: { mask: FaceMask; w: number; h: number; ride?: Affine } | null = null) {
   const m = similarity(keyPoints(local, 1, 1, 2), template(SIZE));
   const original = alignedPixels(r.canvas, m, SIZE);
   const n = local.length / 2, uv = new Float32Array(n * 2);
   for (let i = 0; i < n; i++) { const [x, y] = apply(m, [local[i * 2], local[i * 2 + 1]]); uv[i * 2] = x / SIZE; uv[i * 2 + 1] = y / SIZE; }
   const mask = faceMask(uv);
   if (occlusion) {
-    const { mask: o, w, h } = occlusion, back = invert(m), sx = o.width / w, sy = o.height / h;
+    const { mask: o, w, h, ride = [1, 0, 0, 0, 1, 0] } = occlusion, back = invert(m), sx = o.width / w, sy = o.height / h;
     for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
       const [rx, ry] = apply(back, [x + 0.5, y + 0.5]);
-      const mx = Math.floor((rx / r.k + r.ox) * sx), my = Math.floor((ry / r.k + r.oy) * sy);
+      const [fx, fy] = apply(ride, [rx / r.k + r.ox, ry / r.k + r.oy]);
+      const mx = Math.floor(fx * sx), my = Math.floor(fy * sy);
       if (mx >= 0 && my >= 0 && mx < o.width && my < o.height && o.data[my * o.width + mx] < 128) mask[(y * SIZE + x) * 4 + 3] = 0;
     }
   }
@@ -246,8 +253,8 @@ async function identityFromImage(bitmap: ImageBitmap, lm: Float32Array) {
 }
 
 /** The live swap: on a copy taken from the frame (which has moved on by the time this finishes). */
-async function swapJob(local: Float32Array, latent: Float32Array, w: number, h: number) {
-  const { image, uv } = await swapAt(liveRegion, local, latent, 'live', latestMask && { mask: latestMask, w, h });
+async function swapJob(local: Float32Array, latent: Float32Array, w: number, h: number, mask: FaceMask | null, ride: Affine) {
+  const { image, uv } = await swapAt(liveRegion, local, latent, 'live', mask && { mask, w, h, ride });
   faceCtx.putImageData(image, 0, 0);
   compositor.setFace(face, uv);
 }
@@ -256,33 +263,41 @@ function render(frame: VideoFrame | ImageBitmap, lm: Float32Array | null, yaw: n
   const w = 'displayWidth' in frame ? frame.displayWidth : frame.width;
   const h = 'displayHeight' in frame ? frame.displayHeight : frame.height;
   const strength = currentStrength();
-  let points: Float32Array | null = null;
+  // A mask that has stopped being renewed (the segmenter gone, or the face was away) is left out: it would cut
+  // a hole where the hand was and protect nothing where it is now.
+  const mask = latestMask && maskFresh(latestMask.ts, ts) ? latestMask : null;
+  let points: Float32Array | null = null, faceTs = ts; // faceTs: when the face was last tracked where it's drawn
   // A hand over the face can make tracking drop out for a frame or two: keep the face where it was meanwhile,
   // rather than flashing the original face through.
-  if (!lm && lastLive && ts - lastLive.ts < HOLD_MS) points = lastLive.points;
+  if (!lm && lastLive && ts - lastLive.ts < HOLD_MS) { points = lastLive.points; faceTs = lastLive.ts; }
   else if (lm) {
     const n = lm.length / 3, raw = new Array<number>(n * 2);
     for (let i = 0; i < n; i++) { raw[i * 2] = lm[i * 3] * w; raw[i * 2 + 1] = lm[i * 3 + 1] * h; }
     points = Float32Array.from(smooth.filter(raw, ts));
     lastLive = { points, ts };
+    keysAt.set(ts, keyPoints(points, 1, 1, 2));
+    for (const t of keysAt.keys()) { if (ts - t <= MASK_MAX_AGE_MS) break; keysAt.delete(t); } // oldest first
+  } else {
+    smooth.reset(); lastLive = null; keysAt.clear();
+    compositor.clearFace(); // a new face appearing shouldn't get the old one's pixels
+  }
+  const ride = maskRide(keysAt, faceTs, mask?.ts ?? faceTs);
+  if (lm && points) {
     liveYaw += (yaw - liveYaw) * YAW_FOLLOW;
     // Start a swap when the model is free; frames keep flowing meanwhile, drawn with the last result.
     const latent = currentLatent(liveYaw);
     if (strength > 0.001 && !busy && latent && swapper) {
       busy = true;
       const local = snapshot(liveRegion, frame, points);
-      swapJob(local, latent, w, h).catch((err) => post({ type: 'log', message: `swap failed: ${err}` })).finally(() => { busy = false; });
+      swapJob(local, latent, w, h, mask, ride).catch((err) => post({ type: 'log', message: `swap failed: ${err}` })).finally(() => { busy = false; });
     }
-  } else {
-    smooth.reset(); lastLive = null;
-    compositor.clearFace(); // a new face appearing shouldn't get the old one's pixels
   }
-  compositor.draw(frame, w, h, points, strength, latestMask);
+  if (compositor.draw(frame, w, h, points, strength, mask, ride) && mask) { maskAge += ts - mask.ts; maskFrames++; }
   frames++;
   const now = performance.now();
   if (now - lastStats > 1000) {
-    post({ type: 'stats', fps: (frames * 1000) / (now - lastStats || 1), inferMs: timings.length ? timings.reduce((a, b) => a + b, 0) / timings.length : 0, backend });
-    frames = 0; lastStats = now;
+    post({ type: 'stats', fps: (frames * 1000) / (now - lastStats || 1), inferMs: timings.length ? timings.reduce((a, b) => a + b, 0) / timings.length : 0, backend, maskAgeMs: maskFrames ? Math.round(maskAge / maskFrames) : null });
+    frames = 0; lastStats = now; maskAge = 0; maskFrames = 0;
   }
   return compositor.canvas;
 }
@@ -295,14 +310,16 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
       if (m.wasmPaths) ort.env.wasm.wasmPaths = m.wasmPaths;
       ort.env.wasm.numThreads = caps.wasmThreads ? Math.max(1, Math.min(8, caps.cores - 1)) : 1;
       emap = extractEmap(m.swapper);
-      const order = m.backend === 'auto' ? candidates(caps) : [m.backend];
-      const made = await createSwapper(m.swapper, order);
+      const all = candidates(caps), bytes = m.swapper, { backend: asked, fallback } = m;
+      // A remembered backend that no longer works (a browser flag switched off, a driver update) gives way to the others.
+      const made = asked === 'auto' ? await createSwapper(bytes, all)
+        : await createSwapper(bytes, [asked]).catch((err) => { if (!fallback) throw err; return createSwapper(bytes, all.filter((b) => b !== asked)); });
       swapper = made.s; backend = made.b;
       arcfaceBytes = m.arcface ?? null;
       mesh = m.mesh;
       compositor = new Compositor(m.mesh);
       if (m.masks) m.masks.onmessage = (ev: MessageEvent<FaceMask>) => { latestMask = ev.data; };
-      post({ type: 'ready', backend, inferMs: made.ms });
+      post({ type: 'ready', backend });
     } else if (m.type === 'arcface') {
       arcfaceBytes = m.bytes;
     } else if (m.type === 'identity') {
