@@ -4,6 +4,7 @@
 // when the swap ran. So between model runs (~10 per second) the last result still follows head pose, mouth,
 // eyes and brows at the camera's full frame rate, instead of sliding around as a flat picture.
 
+import type { Affine } from './geometry.ts';
 import { visibility, type Mesh } from './mesh.ts';
 import type { FaceMask } from './protocol.ts';
 
@@ -38,6 +39,7 @@ in vec2 uv;
 in float w;
 uniform sampler2D face;
 uniform sampler2D skin;   // 0 where something is in front of the face, over the whole frame (white when occlusion is off)
+uniform mat3 ride;        // from this frame's pixels to where they were when that mask was made
 uniform vec2 size;
 uniform float strength;
 out vec4 color;
@@ -45,7 +47,7 @@ void main() {
   // Fade near the crop's border too, where the model has no face to draw.
   vec2 e = smoothstep(0.0, 0.06, uv) * smoothstep(0.0, 0.06, 1.0 - uv);
   // A hand or mic in front of the face stays in front, its edge given a little extra room (the mask is low resolution).
-  float s = smoothstep(0.45, 0.85, texture(skin, vec2(gl_FragCoord.x / size.x, 1.0 - gl_FragCoord.y / size.y)).r);
+  float s = smoothstep(0.45, 0.85, texture(skin, (ride * vec3(gl_FragCoord.x, size.y - gl_FragCoord.y, 1.0)).xy / size).r);
   color = vec4(texture(face, uv).rgb, w * e.x * e.y * s * strength);
 }`;
 
@@ -189,12 +191,13 @@ export class Compositor {
     gl.frontFace(front > 0 ? gl.CW : gl.CCW);
   }
 
-  private beginFaces(width: number, height: number, mask: FaceMask | null) {
+  private beginFaces(width: number, height: number, mask: FaceMask | null, [a, b, c, d, e, f]: Affine = [1, 0, 0, 0, 1, 0]) {
     const gl = this.gl;
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.faceProg);
     gl.uniform2f(gl.getUniformLocation(this.faceProg, 'size'), width, height);
+    gl.uniformMatrix3fv(gl.getUniformLocation(this.faceProg, 'ride'), false, [a, d, 0, b, e, 0, c, f, 1]); // by columns
     gl.activeTexture(gl.TEXTURE1);
     this.setSkin(mask);
     gl.uniform1i(gl.getUniformLocation(this.faceProg, 'skin'), 1);
@@ -219,12 +222,15 @@ export class Compositor {
     gl.bindVertexArray(null);
   }
 
-  /** Draws `frame`, then the face on `points` (pixels, x/y pairs for every landmark) when there is one. */
-  draw(frame: TexImageSource, width: number, height: number, points: Float32Array | null, strength: number, mask: FaceMask | null = null) {
+  /**
+   * Draws `frame`, then the face on `points` (pixels, x/y pairs for every landmark) when there is one.
+   * `ride`: how the face has moved since `mask` was made (see maskRide). Says whether a face was drawn.
+   */
+  draw(frame: TexImageSource, width: number, height: number, points: Float32Array | null, strength: number, mask: FaceMask | null = null, ride?: Affine) {
     const gl = this.gl;
     this.drawFrame(frame, width, height);
-    if (!points || this.current < 0 || strength <= 0.001) return;
-    this.beginFaces(width, height, mask);
+    if (!points || this.current < 0 || strength <= 0.001) return false;
+    this.beginFaces(width, height, mask, ride);
     this.place(points);
     const cur = this.slots[this.current];
     const t = Math.min(1, (performance.now() - cur.since) / CROSSFADE_MS);
@@ -239,5 +245,6 @@ export class Compositor {
     if (this.hasPrevious && t < 1) drawSlot(this.slots[(this.current + 1) % 2], strength);
     drawSlot(cur, this.hasPrevious ? strength * t : strength);
     gl.bindVertexArray(null);
+    return true; // a face was drawn
   }
 }

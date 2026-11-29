@@ -22,14 +22,14 @@ download the swapped video.
   WebGPU (Metal on Apple Silicon, D3D12 or Vulkan on Windows and Linux GPUs), WebNN where the browser has it,
   or multi-threaded WebAssembly on the CPU.
 - **Picks the right model precision.** It uses half-precision weights on GPUs that support `shader-f16`
-  (half the download, faster) and full precision everywhere else.
+  (half the download, faster) and full precision everywhere else, WebNN included (it runs fp32 three times faster).
 - **Stays smooth when the model is slower than the camera.** The swap model runs as often as the device allows,
   for example about 10 times a second on an Apple M-series GPU. In between, the latest swapped face is drawn on a
   478-point face mesh that follows the current frame, so head turns, the mouth, eyes and brows move at the
   camera's full frame rate. Each new result crossfades in over 70 ms, and its colour correction is smoothed
   over time, so there's no shimmer.
-- **Keeps hands in front.** A segmentation model finds face skin, so a hand, microphone or cup in front of the
-  face stays in front instead of being painted over. It runs in its own worker and never holds up the video.
+- **Keeps hands in front.** A segmentation model finds what's in front of the face (a hand, a microphone, a
+  cup), so it stays in front instead of being painted over. It runs in its own worker and never holds up the video.
 - **Checks photos.** `findFaces` finds every face in a photo, including small faces in group or full-body
   shots, and flags what would make the result less accurate: a small, turned, blurry, dark or overexposed face.
 - **Swaps faces in video files.** `scanVideo` finds the people in a clip (or a part of it); `swapVideo` maps
@@ -161,7 +161,7 @@ the camera's frame rate; the faster the GPU, the more often the face itself is f
 
 Estimates scale the M2 Max measurement by each GPU's FP32 throughput, assuming WebGPU reaches 20–35% of peak
 on this model (the M2 Max reaches about 27%). Treat them as a range, and check your own device with the demo:
-it shows fps, swaps per second and latency.
+it shows fps, swaps per second, latency and how far behind the frame the occlusion mask is.
 
 Video files take one swap per face per frame, plus decoding and encoding. On the M2 Max with WebGPU, a 6-second
 720p clip (180 frames) took 26 s with one face and 41 s with two; mapping two people to two different faces
@@ -181,7 +181,8 @@ WebGPU (30 ms per swap instead of 95 ms). It's still behind a flag:
 1. Open `chrome://flags/#web-machine-learning-neural-network` (Edge: `edge://flags`, same name).
 2. Set **Enables WebNN API** to **Enabled**, then click **Relaunch**.
 3. Keep the backend on `'auto'` (in the demo: *Fastest for this device*). It benchmarks WebGPU and WebNN once
-   and keeps the faster one.
+   and keeps the faster one. With WebNN on, the full-precision model is downloaded (555 MB instead of 278 MB):
+   WebNN runs it in about 30 ms and the half-precision one in about 110 ms.
 
 Core ML's Neural Engine on its own is slower for this model (320–535 ms): the speed-up comes from Core ML on the GPU.
 
@@ -221,8 +222,8 @@ Identities can be stored as embeddings, so apps can offer preset faces without e
    (ArcFace, projected through the model's own embedding map). Morphing interpolates between two identity
    vectors on the sphere.
 4. **Blend.** The new face is colour-matched to the scene lighting. It is then drawn with WebGL on the face
-   mesh of the current frame, with a soft edge that follows the jaw and hairline, only where the segmenter sees
-   face skin.
+   mesh of the current frame, with a soft edge that follows the jaw and hairline, except where the segmenter
+   sees a hand, clothing or an object in front.
 
 ## Run the demo
 

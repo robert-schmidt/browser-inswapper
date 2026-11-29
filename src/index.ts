@@ -7,8 +7,9 @@
 //   swap.setIdentity({ image: other }, { morphMs: 1500 });           // morphs live
 
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
-import { probe, rememberedBackend, rememberBackend, swapperPrecision, type Backend, type Capabilities } from './backend.ts';
+import { forgetBackend, probe, rememberedBackend, rememberBackend, swapperPrecision, type Backend, type Capabilities } from './backend.ts';
 import { DEFAULT_LANDMARKER, DEFAULT_SEGMENTER, loadModel, type ModelSet, type ModelSpec, type Progress } from './models.ts';
+import { HOLD_MS, segmentDue } from './occlusion.ts';
 import type { ToMain, ToWorker } from './protocol.ts';
 import { buildMesh } from './mesh.ts';
 import { EYES, FACE_OVAL, MOUTH, keyPoints, similarity, template, toCanvas, toPixels, yawOf } from './geometry.ts';
@@ -35,7 +36,10 @@ export type FaceSwapOptions = {
   onProgress?: (p: Progress) => void;
   onStats?: (s: Stats) => void;
   onLog?: (message: string) => void;
-  /** Keep hands, microphones and other things in front of the face visible (default true; adds a 16 MB model). */
+  /**
+   * Keep hands, microphones and other things in front of the face visible (default true; adds a 16 MB model).
+   * If that model can't be loaded, the swap runs without it and `onLog` says so.
+   */
   occlusion?: boolean;
   /**
    * Where the worker files are served, if your bundler mishandles workers from packages (Next.js does: it
@@ -47,8 +51,12 @@ export type FaceSwapOptions = {
   tracking?: 'CPU' | 'GPU';
 };
 
-/** `latencyMs`: from a camera frame arriving to its swapped copy leaving (tracking + compositing), averaged. */
-export type Stats = { fps: number; inferMs: number; backend: Backend; latencyMs: number };
+/**
+ * `latencyMs`: from a camera frame arriving to its swapped copy leaving (tracking + compositing), averaged.
+ * `maskAgeMs`: how far behind the frame the occlusion mask was, averaged over the last second's frames; null
+ * while no mask is in use (occlusion off, no face, or the segmenter has stopped).
+ */
+export type Stats = { fps: number; inferMs: number; backend: Backend; latencyMs: number; maskAgeMs: number | null };
 /**
  * Who to swap to: a photo (`face` from findFaces picks one of several), a stored `embedding`, or `views`: the same
  * person photographed at several head turns (from `identityView`), so faces turned to the side use the matching photo.
@@ -111,9 +119,11 @@ const MP_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/was
 
 export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
   const caps = await probe();
-  const wanted = opts.backend && opts.backend !== 'auto' ? opts.backend : rememberedBackend(caps) ?? 'auto';
-  // Model precision follows the likely backend: fp16 for GPUs with half precision, fp32 otherwise.
-  const likely: Backend = wanted !== 'auto' ? wanted : caps.webgpu.available ? 'webgpu' : caps.webnn ? 'webnn' : 'wasm';
+  const forced = opts.backend && opts.backend !== 'auto' ? opts.backend : null;
+  const wanted = forced ?? rememberedBackend(caps) ?? 'auto';
+  // Model precision follows the likely backend: fp16 for GPUs with half precision, fp32 otherwise. WebNN is
+  // switched on by hand and wins the benchmark with the fp32 model (see swapperPrecision), so it comes first.
+  const likely: Backend = wanted !== 'auto' ? wanted : caps.webnn ? 'webnn' : caps.webgpu.available ? 'webgpu' : 'wasm';
   const fp = swapperPrecision(likely, caps);
   const swapSpec = (fp === 'fp16' ? opts.models.swapperFp16 : opts.models.swapperFp32) ?? opts.models.swapperFp32 ?? opts.models.swapperFp16;
   if (!swapSpec) throw new Error('models.swapperFp16 or models.swapperFp32 is required.');
@@ -122,7 +132,8 @@ export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
   const [swapBytes, landmarkerBytes, segmenterBytes] = await Promise.all([
     loadModel('swapper', swapSpec, opts.onProgress),
     loadModel('landmarker', opts.models.landmarker ?? DEFAULT_LANDMARKER, opts.onProgress),
-    occlusion ? loadModel('segmenter', opts.models.segmenter ?? DEFAULT_SEGMENTER, opts.onProgress) : null,
+    // Occlusion is an extra: without its model the swap still starts.
+    occlusion ? loadModel('segmenter', opts.models.segmenter ?? DEFAULT_SEGMENTER, opts.onProgress).catch((err) => { opts.onLog?.(`occlusion off: ${err.message}`); return null; }) : null,
   ]);
 
   const vision = await FilesetResolver.forVisionTasks(opts.mediapipeWasm ?? MP_CDN);
@@ -141,19 +152,28 @@ export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
     : new Worker(new URL('./segment-worker.ts', import.meta.url), { type: 'module', name });
   const segWorker = segmenterBytes ? occlusionWorker('browser-inswapper-occlusion') : null;
   const masks = new MessageChannel();
-  let segIdle = false, lastSeg = 0, segSent = 0, segMs = 60;
+  let segIdle = false, segOff = false, lastSeg = 0, segSent = 0, segMs = 60, segQuiet = false;
+  let lastFace = -Infinity; // the last frame a face was tracked on
   if (segWorker) {
     segWorker.onmessage = (e: MessageEvent<{ type: string; message?: string }>) => {
-      if (e.data.type === 'done') segMs = segMs * 0.8 + (performance.now() - segSent) * 0.2;
+      if (e.data.type === 'done') {
+        segMs = segMs * 0.8 + (performance.now() - segSent) * 0.2;
+        if (segQuiet) { segQuiet = false; opts.onLog?.('occlusion back on'); }
+      }
       if (e.data.type === 'ready' || e.data.type === 'done') segIdle = true;
-      else if (e.data.type === 'error') opts.onLog?.(`occlusion off: ${e.data.message}`);
+      else if (e.data.type === 'error') { segOff = true; opts.onLog?.(`occlusion off: ${e.data.message}`); }
     };
+    segWorker.onerror = (e) => opts.onLog?.(`occlusion worker error: ${e.message || 'it failed to load'}`);
     segWorker.postMessage({ type: 'init', model: segmenterBytes, wasm: opts.mediapipeWasm ?? MP_CDN, port: masks.port1 }, [segmenterBytes!, masks.port1]);
   }
   const segment = (source: CanvasImageSource | VideoFrame, w: number, h: number, ts: number) => {
-    // As often as the device keeps up: the segmenter busy at most half the time (every frame on a fast GPU, so a
-    // hand in front of the face is masked where it is now, not where it was), and at least 8 masks a second.
-    if (!segWorker || !segIdle || !w || ts - lastSeg < Math.min(125, 2 * segMs)) return;
+    if (!segWorker || segOff || !w) return;
+    if (!segIdle) {
+      // A segmenter that stops answering (its worker or its GPU gone) is said once; its last mask expires by itself.
+      if (segSent && !segQuiet && performance.now() - segSent > 5000) { segQuiet = true; opts.onLog?.('occlusion paused: the segmenter hasn’t answered for 5 s'); }
+      return;
+    }
+    if (!segmentDue(ts, lastSeg, segMs)) return;
     segIdle = false; lastSeg = ts; segSent = performance.now();
     const copy = typeof VideoFrame !== 'undefined' && source instanceof VideoFrame ? source.clone() : source;
     createImageBitmap(copy as ImageBitmapSource, { resizeWidth: 256, resizeHeight: Math.max(16, Math.round((256 * h) / w)), resizeQuality: 'low' })
@@ -198,10 +218,12 @@ export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
       pending.clear();
     };
   }, () => {});
-  send({ type: 'init', swapper: swapBytes, backend: wanted, caps, wasmPaths: opts.ortWasmPaths ?? ORT_CDN, mesh: buildMesh(FaceLandmarker.FACE_LANDMARKS_TESSELATION, FACE_OVAL, 478, undefined, [...EYES, MOUTH]), masks: segWorker ? masks.port2 : undefined },
+  send({ type: 'init', swapper: swapBytes, backend: wanted, fallback: !forced, caps, wasmPaths: opts.ortWasmPaths ?? ORT_CDN, mesh: buildMesh(FaceLandmarker.FACE_LANDMARKS_TESSELATION, FACE_OVAL, 478, undefined, [...EYES, MOUTH]), masks: segWorker ? masks.port2 : undefined },
     segWorker ? [swapBytes, masks.port2] : [swapBytes]);
   const { backend } = await ready;
-  if (wanted === 'auto') rememberBackend(backend, caps); // a forced choice isn't a benchmark result
+  // A forced choice isn't a benchmark result. Nor is a fallback from a remembered backend that failed (perhaps
+  // once, the GPU short of memory): forgotten, so the next start compares them all again.
+  if (!forced && backend !== wanted) { if (wanted === 'auto') rememberBackend(backend, caps); else forgetBackend(); }
 
   let arcfaceSent = false;
   type Detection = { faceLandmarks: { x: number; y: number; z: number }[][]; facialTransformationMatrixes?: { data: ArrayLike<number> }[] };
@@ -378,7 +400,8 @@ export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
       const ts = monotonic(timestampMs);
       const result = landmarker.detectForVideo(source as HTMLVideoElement, ts), lm = landmarksOf(result), yaw = yawAt(result);
       const [sw, sh] = sizeOf(source);
-      if (lm) segment(source, sw, sh, ts);
+      if (lm) lastFace = ts;
+      if (ts - lastFace < HOLD_MS) segment(source, sw, sh, ts); // through the hold too: a hand passing over the face is when the mask matters
       const frame = typeof VideoFrame !== 'undefined' && source instanceof VideoFrame ? source : await createImageBitmap(source as ImageBitmapSource);
       const m = await request<Extract<ToMain, { type: 'frame' }>>((id) => ({ type: 'frame', id, frame, landmarks: lm, yaw, ts }), [frame as Transferable]);
       if (m.frame instanceof ImageBitmap) return m.frame;
@@ -428,7 +451,8 @@ export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
         try {
           const result = landmarker.detectForVideo(frame as unknown as HTMLVideoElement, ts);
           lm = landmarksOf(result); yaw = yawAt(result);
-          if (lm) segment(frame, frame.displayWidth, frame.displayHeight, ts);
+          if (lm) lastFace = ts;
+          if (ts - lastFace < HOLD_MS) segment(frame, frame.displayWidth, frame.displayHeight, ts);
         } catch { /* keep the frame unswapped */ }
         request<Extract<ToMain, { type: 'frame' }>>((id) => ({ type: 'frame', id, frame, landmarks: lm, yaw, ts }), [frame])
           // Don't wait on write(): it can stay pending while the sink is idle, which would stall the loop.
