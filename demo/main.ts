@@ -1,4 +1,4 @@
-import { createFaceSwap, ISSUE_TEXT, KNOWN_SHA256, probe, type Backend, type FaceSwap, type FoundFace, type IdentityView, type VideoScan } from '../src/index.ts';
+import { createFaceSwap, ISSUE_TEXT, KNOWN_SHA256, probe, type Backend, type SwapModel, type FaceSwap, type FoundFace, type IdentityView, type VideoScan } from '../src/index.ts';
 
 // Models: local files on a dev machine (see models/README.md), public mirrors elsewhere (the hosted demo).
 // ?models=https://…/ points at your own copies. Every file is checked against its SHA-256 either way.
@@ -9,6 +9,7 @@ const models = {
   landmarker: { url: local ? local + 'face_landmarker.task' : 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', sha256: KNOWN_SHA256.landmarker },
   swapperFp16: { url: local ? local + 'inswapper_128_fp16.onnx' : HF + 'facefusion/models-3.0.0/resolve/main/inswapper_128_fp16.onnx', sha256: KNOWN_SHA256.swapperFp16 },
   swapperFp32: { url: local ? local + 'inswapper_128.onnx' : HF + 'facefusion/models-3.0.0/resolve/main/inswapper_128.onnx', sha256: KNOWN_SHA256.swapperFp32 },
+  hyperswap: { url: local ? local + 'hyperswap_1a_256.onnx' : HF + 'facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx', sha256: KNOWN_SHA256.hyperswap },
   arcface: { url: local ? local + 'w600k_r50.onnx' : HF + 'public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx', sha256: KNOWN_SHA256.arcface },
   segmenter: { url: local ? local + 'selfie_multiclass_256x256.tflite' : 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite', sha256: KNOWN_SHA256.segmenter },
 };
@@ -16,7 +17,7 @@ const models = {
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const output = $<HTMLVideoElement>('output'), original = $<HTMLVideoElement>('original');
 const status = $('status'), log = $('log'), progress = $<HTMLProgressElement>('progress');
-const backendSel = $<HTMLSelectElement>('backend'), videoBackend = $<HTMLSelectElement>('videoBackend'), strength = $<HTMLInputElement>('strength');
+const modelSel = $<HTMLSelectElement>('model'), backendSel = $<HTMLSelectElement>('backend'), videoBackend = $<HTMLSelectElement>('videoBackend'), strength = $<HTMLInputElement>('strength');
 
 type Identity = { image: string; face?: FoundFace } | { views: IdentityView[] } | null;
 let swap: FaceSwap | null = null;
@@ -40,6 +41,8 @@ void probe().then((caps) => {
   // The video section has its own copy of the menu: one engine, so both always show the same choice.
   videoBackend.replaceChildren(...[...backendSel.options].map((o) => o.cloneNode(true)));
   videoBackend.value = backendSel.value; videoBackend.title = backendSel.title;
+  // HyperSwap runs live only on WebGPU with half precision.
+  if (!caps.webgpu.f16) { modelSel.options[1].disabled = true; modelSel.options[1].textContent += ': needs WebGPU with half precision'; }
   if (!caps.webnn) backendSel.title = 'Neural engine: in Chrome or Edge, turn on chrome://flags/#web-machine-learning-neural-network and relaunch.';
   // Macs gain the most (Core ML): show how to switch it on.
   $('webnnTip').hidden = caps.webnn || !/Mac/i.test(navigator.platform || navigator.userAgent);
@@ -68,6 +71,7 @@ async function ensureEngine() {
   try {
     swap = await createFaceSwap({
       models,
+      swapModel: modelSel.value as SwapModel,
       backend: backendSel.value as Backend | 'auto',
       onProgress: (p) => {
         progress.max = p.total || 1; progress.value = p.loaded;
@@ -139,6 +143,7 @@ $('sample').onclick = async () => {
   await start(track);
 };
 videoBackend.onchange = () => { backendSel.value = videoBackend.value; void backendSel.onchange!(new Event('change')); };
+modelSel.onchange = () => void backendSel.onchange!(new Event('change')); // a new engine either way
 backendSel.onchange = async () => {
   videoBackend.value = backendSel.value;
   swap?.dispose(); swap = null; swapped?.stop();
@@ -512,7 +517,7 @@ vGo.onclick = async () => {
   const resume = input?.readyState === 'live' && swapped ? input.clone() : null;
   stopRecording(); swapped?.stop(); swapped = null;
   if (resume) status.textContent = 'Paused while the video is processed';
-  for (const el of [backendSel, videoBackend, rec, $<HTMLButtonElement>('camera'), $<HTMLButtonElement>('sample')]) el.disabled = true;
+  for (const el of [modelSel, backendSel, videoBackend, rec, $<HTMLButtonElement>('camera'), $<HTMLButtonElement>('sample')]) el.disabled = true;
   vResult.hidden = true; vDownload.hidden = true;
   vStatus.textContent = 'Preparing the faces…';
   try {
@@ -548,7 +553,7 @@ vGo.onclick = async () => {
     vStatus.textContent = videoAbort.signal.aborted ? 'Canceled.' : `Couldn’t finish: ${(err as Error).message}`;
   } finally {
     updateGo(); $('videoCancel').hidden = true; vProgress.hidden = true; videoAbort = null;
-    for (const el of [backendSel, videoBackend, $<HTMLButtonElement>('camera'), $<HTMLButtonElement>('sample')]) el.disabled = false;
+    for (const el of [modelSel, backendSel, videoBackend, $<HTMLButtonElement>('camera'), $<HTMLButtonElement>('sample')]) el.disabled = false;
     if (resume) await start(resume);
   }
 };

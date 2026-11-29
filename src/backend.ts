@@ -3,6 +3,8 @@
 // the final choice comes from a short benchmark in the worker and is remembered per device.
 
 export type Backend = 'webgpu' | 'webnn' | 'wasm';
+/** The swap model: InsightFace's inswapper (128 px) or FaceFusion's HyperSwap (256 px). */
+export type SwapModel = 'inswapper' | 'hyperswap';
 export type Capabilities = {
   webgpu: { available: boolean; vendor: string; architecture: string; f16: boolean };
   webnn: boolean;
@@ -66,15 +68,17 @@ const KEY = 'heisenbert-faceswap:backend';
 // browser update gets a fresh benchmark (a bare remembered name kept WebGPU after WebNN was switched on).
 const deviceKey = (c: Capabilities) =>
   [c.webgpu.available, c.webgpu.vendor, c.webgpu.architecture, c.webgpu.f16, c.webnn, c.wasmThreads, typeof navigator !== 'undefined' ? navigator.userAgent : ''].join('|');
-export function rememberedBackend(c: Capabilities): Backend | null {
+// One remembered choice per swap model: they don't run fastest on the same backend.
+const keyOf = (model: SwapModel) => (model === 'inswapper' ? KEY : `${KEY}:${model}`);
+export function rememberedBackend(c: Capabilities, model: SwapModel = 'inswapper'): Backend | null {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? 'null') as { backend?: string; device?: string } | null;
+    const v = JSON.parse(localStorage.getItem(keyOf(model)) ?? 'null') as { backend?: string; device?: string } | null;
     return v?.device === deviceKey(c) && (v.backend === 'webgpu' || v.backend === 'webnn' || v.backend === 'wasm') ? v.backend : null;
   } catch { return null; }
 }
-export function forgetBackend() {
-  try { localStorage.removeItem(KEY); } catch { /* private mode */ }
+export function forgetBackend(model: SwapModel = 'inswapper') {
+  try { localStorage.removeItem(keyOf(model)); } catch { /* private mode */ }
 }
-export function rememberBackend(b: Backend, c: Capabilities) {
-  try { localStorage.setItem(KEY, JSON.stringify({ backend: b, device: deviceKey(c) })); } catch { /* private mode */ }
+export function rememberBackend(b: Backend, c: Capabilities, model: SwapModel = 'inswapper') {
+  try { localStorage.setItem(keyOf(model), JSON.stringify({ backend: b, device: deviceKey(c) })); } catch { /* private mode */ }
 }

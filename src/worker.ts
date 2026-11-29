@@ -11,10 +11,12 @@ import { candidates, sessionOptions, type Backend, type Capabilities } from './b
 import { FaceFilter } from './filters.ts';
 import { FACE_OVAL, apply, invert, keyPoints, similarity, template, toCanvas, type Affine, type Point } from './geometry.ts';
 import { HOLD_MS, MASK_MAX_AGE_MS, maskFresh, maskRide } from './occlusion.ts';
-import { blendLatents, extractEmap, identityLatent, latentAt, type PoseLatent } from './onnx-emap.ts';
+import { blendLatents, extractEmap, identityLatent, latentAt, normalize, type PoseLatent } from './onnx-emap.ts';
 import type { FaceMask, IdentityView, ToMain, ToWorker } from './protocol.ts';
 
-const SIZE = 128;
+// The swap model's face size and pixel scaling (model input = (pixel - mean) / std): inswapper 128 px in [0, 1],
+// HyperSwap 256 px in [-1, 1]. Set at init.
+let SIZE = 128, pixelMean = 0, pixelStd = 255;
 const COLOR_MATCH = 0.3; // pull the swapped face's mean colour this far towards the original light (1 = fully: loses skin tone)
 
 // The swap model behind one call. (ponytail: WebGPU graph capture measured within 2% of a plain run on an M2 Max,
@@ -25,7 +27,7 @@ let arcface: ort.InferenceSession | null = null;
 let arcfaceBytes: ArrayBuffer | null = null;
 let backend: Backend = 'wasm';
 let caps: Capabilities;
-let emap: Float32Array;
+let emap: Float32Array | null = null; // inswapper's identity projection; HyperSwap takes the plain normalised embedding
 
 // Identity: the one being shown (one latent per photo angle), a morph in progress, and how strongly the swap is
 // applied (fades on/off).
@@ -81,7 +83,7 @@ function currentLatent(yaw: number) {
 }
 /** Photo identities → swap latents, sorted by angle. */
 const poseLatents = (views: IdentityView[]): PoseLatent[] =>
-  views.map((v) => ({ latent: identityLatent(v.embedding, emap), yaw: v.yaw })).sort((a, b) => a.yaw - b.yaw);
+  views.map((v) => ({ latent: emap ? identityLatent(v.embedding, emap) : normalize(v.embedding), yaw: v.yaw })).sort((a, b) => a.yaw - b.yaw);
 const YAW_FOLLOW = 0.3; // how quickly the identity follows a turning head (per frame): steady, without lagging the turn
 const currentStrength = () => strengthFrom + (strengthTo - strengthFrom) * ease(progress(strengthStart, strengthMs));
 
@@ -183,7 +185,8 @@ function faceMask(uv: Float32Array) {
 /** Runs the swap on an aligned crop and colour-matches it to the original; `key` keeps each face's colour steady over time. */
 async function swapFace(original: ImageData, mask: Uint8ClampedArray, latent: Float32Array, key: string) {
   const t0 = performance.now();
-  const o = await exclusive(() => swapper!.run(toFloats(original, 0, 255), latent));
+  const o = await exclusive(() => swapper!.run(toFloats(original, pixelMean, pixelStd), latent));
+  for (let i = 0; i < o.length; i++) o[i] = (o[i] * pixelStd + pixelMean) / 255; // the model's output scale → 0..1
   const n = SIZE * SIZE, src = original.data;
   // Colour match inside the mask: shift the swapped face's mean towards the original skin and light.
   const mo = [0, 0, 0], ms = [0, 0, 0];
@@ -309,8 +312,12 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
       caps = m.caps;
       if (m.wasmPaths) ort.env.wasm.wasmPaths = m.wasmPaths;
       ort.env.wasm.numThreads = caps.wasmThreads ? Math.max(1, Math.min(8, caps.cores - 1)) : 1;
-      emap = extractEmap(m.swapper);
-      const all = candidates(caps), bytes = m.swapper, { backend: asked, fallback } = m;
+      const hyper = m.model === 'hyperswap';
+      [SIZE, pixelMean, pixelStd] = hyper ? [256, 127.5, 127.5] : [128, 0, 255];
+      for (const c of [face, maskCanvas]) { c.width = SIZE; c.height = SIZE; }
+      emap = hyper ? null : extractEmap(m.swapper);
+      // WebNN can't build HyperSwap's graph (Chrome 158: a 6-dimensional reshape in its pixel shuffle).
+      const all = candidates(caps).filter((b) => !(hyper && b === 'webnn')), bytes = m.swapper, { backend: asked, fallback } = m;
       // A remembered backend that no longer works (a browser flag switched off, a driver update) gives way to the others.
       const made = asked === 'auto' ? await createSwapper(bytes, all)
         : await createSwapper(bytes, [asked]).catch((err) => { if (!fallback) throw err; return createSwapper(bytes, all.filter((b) => b !== asked)); });

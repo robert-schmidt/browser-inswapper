@@ -28,6 +28,9 @@ download the swapped video.
   478-point face mesh that follows the current frame, so head turns, the mouth, eyes and brows move at the
   camera's full frame rate. Each new result crossfades in over 70 ms, and its colour correction is smoothed
   over time, so there's no shimmer.
+- **A sharper model to choose.** `swapModel: 'hyperswap'` uses FaceFusion's HyperSwap, which draws the face at
+  256 pixels instead of 128, so eyes and skin stay sharp close to the camera. On WebGPU it's faster too (M2 Max:
+  45 ms per swap against 88). It needs WebGPU with half precision, and its licence allows research use only.
 - **Keeps hands in front.** A segmentation model finds what's in front of the face (a hand, a microphone, a
   cup), so it stays in front instead of being painted over. It runs in its own worker and never holds up the video.
 - **Checks photos.** `findFaces` finds every face in a photo, including small faces in group or full-body
@@ -147,6 +150,7 @@ the camera's frame rate; the faster the GPU, the more often the face itself is f
 | --- | --- | --- | --- | --- |
 | MacBook Pro, M2 Max (38-core GPU) | WebNN (Core ML, GPU) | 30 ms | ~30 (every frame) | measured |
 | MacBook Pro, M2 Max (38-core GPU) | WebGPU (Metal) | 95 ms | ~10 | measured |
+| MacBook Pro, M2 Max (38-core GPU) | WebGPU (Metal), HyperSwap 256 px | 45–56 ms | ~18–22 | measured |
 | M4 Pro (20-core GPU) | WebNN (Core ML, GPU) | 40–55 ms | 18–25 | estimate |
 | M1 / M2 (8–10-core GPU) | WebGPU (Metal) | 400–550 ms | 2–3 | estimate |
 | M4 Pro (20-core GPU) | WebGPU (Metal) | 110–150 ms | 7–9 | estimate |
@@ -207,9 +211,10 @@ No model weights ship with this package. You host them, and their licences are s
 | `w600k_r50` (ArcFace, from InsightFace `buffalo_l`) | Turning a photo into an identity | By InsightFace. Non-commercial research use; commercial licences from InsightFace |
 | MediaPipe Face Landmarker | Finding and tracking the face (478 points) | Apache-2.0, by Google |
 | MediaPipe multiclass selfie segmenter | Keeping hands and objects in front of the face (`occlusion`, on by default) | Apache-2.0, by Google |
+| HyperSwap 1a, 1b or 1c (`hyperswap_1a_256` etc., 403 MB) | The swap, at 256 px, with `swapModel: 'hyperswap'` (optional) | By FaceFusion. ResearchRAIL: research use only |
 
-The MediaPipe models default to Google's hosted copies. The hosted demo loads the InsightFace models from public
-Hugging Face mirrors whose files match these fingerprints. `KNOWN_SHA256` lists the fingerprints of the public builds this library was developed and tested with.
+The MediaPipe models default to Google's hosted copies. The hosted demo loads the InsightFace models and HyperSwap from
+public Hugging Face mirrors whose files match these fingerprints. `KNOWN_SHA256` lists the fingerprints of the public builds this library was developed and tested with.
 Identities can be stored as embeddings, so apps can offer preset faces without ever loading the ArcFace model.
 
 ## How it works

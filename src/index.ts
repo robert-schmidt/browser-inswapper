@@ -7,7 +7,7 @@
 //   swap.setIdentity({ image: other }, { morphMs: 1500 });           // morphs live
 
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
-import { forgetBackend, probe, rememberedBackend, rememberBackend, swapperPrecision, type Backend, type Capabilities } from './backend.ts';
+import { forgetBackend, probe, rememberedBackend, rememberBackend, swapperPrecision, type Backend, type Capabilities, type SwapModel } from './backend.ts';
 import { DEFAULT_LANDMARKER, DEFAULT_SEGMENTER, loadModel, type ModelSet, type ModelSpec, type Progress } from './models.ts';
 import { HOLD_MS, segmentDue } from './occlusion.ts';
 import type { ToMain, ToWorker } from './protocol.ts';
@@ -17,7 +17,7 @@ import { faceIssues, type FaceIssue } from './faces.ts';
 import type { FaceMask, IdentityView } from './protocol.ts';
 import type { SwapVideoOptions, VideoEngine, VideoInfo, VideoRange, VideoScan } from './video.ts';
 
-export type { Backend, Capabilities } from './backend.ts';
+export type { Backend, Capabilities, SwapModel } from './backend.ts';
 export type { ModelSet, ModelSpec, Progress } from './models.ts';
 export { KNOWN_SHA256, clearModelCache } from './models.ts';
 export { probe } from './backend.ts';
@@ -27,6 +27,13 @@ export type { SwapVideoOptions, VideoInfo, VideoPerson, VideoProgress, VideoRang
 
 export type FaceSwapOptions = {
   models: ModelSet;
+  /**
+   * 'inswapper' (default): 128 px, runs on every backend. 'hyperswap' (`models.hyperswap`): FaceFusion's HyperSwap
+   * draws the face at 256 px, so it stays sharp close to the camera, and on WebGPU it's faster too (M2 Max: 45 ms
+   * against 88). It needs WebGPU with half precision (`shader-f16`): WebNN can't run it and the CPU takes about
+   * half a second a swap. Its licence (ResearchRAIL) allows research use only.
+   */
+  swapModel?: SwapModel;
   /** 'auto' (default) benchmarks this device once and remembers the fastest. */
   backend?: Backend | 'auto';
   /** Where onnxruntime-web's .wasm/.mjs files are served (default: jsDelivr, pinned). */
@@ -119,14 +126,16 @@ const MP_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/was
 
 export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
   const caps = await probe();
+  const model = opts.swapModel ?? 'inswapper';
   const forced = opts.backend && opts.backend !== 'auto' ? opts.backend : null;
-  const wanted = forced ?? rememberedBackend(caps) ?? 'auto';
+  const wanted = forced ?? rememberedBackend(caps, model) ?? 'auto';
   // Model precision follows the likely backend: fp16 for GPUs with half precision, fp32 otherwise. WebNN is
   // switched on by hand and wins the benchmark with the fp32 model (see swapperPrecision), so it comes first.
   const likely: Backend = wanted !== 'auto' ? wanted : caps.webnn ? 'webnn' : caps.webgpu.available ? 'webgpu' : 'wasm';
   const fp = swapperPrecision(likely, caps);
-  const swapSpec = (fp === 'fp16' ? opts.models.swapperFp16 : opts.models.swapperFp32) ?? opts.models.swapperFp32 ?? opts.models.swapperFp16;
-  if (!swapSpec) throw new Error('models.swapperFp16 or models.swapperFp32 is required.');
+  const swapSpec = model === 'hyperswap' ? opts.models.hyperswap
+    : (fp === 'fp16' ? opts.models.swapperFp16 : opts.models.swapperFp32) ?? opts.models.swapperFp32 ?? opts.models.swapperFp16;
+  if (!swapSpec) throw new Error(model === 'hyperswap' ? 'models.hyperswap is required for swapModel \'hyperswap\'.' : 'models.swapperFp16 or models.swapperFp32 is required.');
 
   const occlusion = opts.occlusion ?? true;
   const [swapBytes, landmarkerBytes, segmenterBytes] = await Promise.all([
@@ -218,12 +227,12 @@ export async function createFaceSwap(opts: FaceSwapOptions): Promise<FaceSwap> {
       pending.clear();
     };
   }, () => {});
-  send({ type: 'init', swapper: swapBytes, backend: wanted, fallback: !forced, caps, wasmPaths: opts.ortWasmPaths ?? ORT_CDN, mesh: buildMesh(FaceLandmarker.FACE_LANDMARKS_TESSELATION, FACE_OVAL, 478, undefined, [...EYES, MOUTH]), masks: segWorker ? masks.port2 : undefined },
+  send({ type: 'init', swapper: swapBytes, model, backend: wanted, fallback: !forced, caps, wasmPaths: opts.ortWasmPaths ?? ORT_CDN, mesh: buildMesh(FaceLandmarker.FACE_LANDMARKS_TESSELATION, FACE_OVAL, 478, undefined, [...EYES, MOUTH]), masks: segWorker ? masks.port2 : undefined },
     segWorker ? [swapBytes, masks.port2] : [swapBytes]);
   const { backend } = await ready;
   // A forced choice isn't a benchmark result. Nor is a fallback from a remembered backend that failed (perhaps
   // once, the GPU short of memory): forgotten, so the next start compares them all again.
-  if (!forced && backend !== wanted) { if (wanted === 'auto') rememberBackend(backend, caps); else forgetBackend(); }
+  if (!forced && backend !== wanted) { if (wanted === 'auto') rememberBackend(backend, caps, model); else forgetBackend(model); }
 
   let arcfaceSent = false;
   type Detection = { faceLandmarks: { x: number; y: number; z: number }[][]; facialTransformationMatrixes?: { data: ArrayLike<number> }[] };

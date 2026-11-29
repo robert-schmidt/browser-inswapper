@@ -10,6 +10,8 @@ export type ModelSet = {
   swapperFp32?: ModelSpec;
   /** ArcFace w600k_r50: only needed to swap to a face from a photo (identities can be passed as embeddings). */
   arcface?: ModelSpec;
+  /** FaceFusion's HyperSwap 1a, 1b or 1c (256 px, fp16): only needed with `swapModel: 'hyperswap'`. ResearchRAIL licence. */
+  hyperswap?: ModelSpec;
   /** MediaPipe multiclass selfie segmenter (.tflite): keeps hands and objects in front of the face. Apache-2.0; defaults to Google's hosted copy. */
   segmenter?: ModelSpec;
 };
@@ -21,6 +23,7 @@ export const KNOWN_SHA256 = {
   swapperFp32: 'a290273ed497312095dac48cdef20feec9d5208298223dd01288ab202b54bea7',
   arcface: '4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43',
   segmenter: 'c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0',
+  hyperswap: 'c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add', // hyperswap_1a_256
 } as const;
 
 export const DEFAULT_LANDMARKER: ModelSpec = {
