@@ -248,6 +248,7 @@ the work, donations are welcome:
 | Solana | `E8tLUC1RhBpRoF1we4onS5MkmpDQVVRvrqbE6Pyhufon` |
 | EVM (Ethereum, Base, …) | `0x8F06CE722d269567EbaEe6eA4fECE247534587A7` |
 | Bitcoin | `bc1q0jcp0e4muy53xlaxhz6pszgp8a9jpj6cmd95qh` |
+| Monero | `42dAQ4wvXHSJcT849sstmVMmp5vPWFbL7PdGvv1WGFiUfmnf78AXpVwbg3X4yZ2xc38QsxJrnniMSKMSJkd1STeLGrssaJs` |
 
 ## Use it responsibly
 
