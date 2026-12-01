@@ -175,7 +175,7 @@ Other numbers from the M2 Max:
 - **Latency:** 35–40 ms from a camera frame arriving to its swapped copy leaving (tracking and compositing;
   the face shown is at most one swap older).
 - **Output:** 27–30 fps with occlusion on.
-- **Startup:** the first start downloads about 300 MB; later starts load from the browser cache in 1–2 s.
+- **Startup:** the first swap downloads 450–750 MB of models, depending on the backend; later starts load from the browser cache in 1–2 s.
 
 ## Faster on Macs: turn on WebNN
 
@@ -234,8 +234,17 @@ Identities can be stored as embeddings, so apps can offer preset faces without e
 
 ```sh
 npm install
-npm run demo        # dev server on http://localhost:5180 (put the model files in ./models first)
+npm run demo        # starts a dev server and opens http://localhost:5180 in your browser
 ```
+
+The server keeps running in that terminal and prints nothing more: that's normal, the demo is in the browser
+(open http://localhost:5180 yourself if no tab opened). Stop it with Ctrl+C. Commands typed into that terminal
+don't run while it's up, so use a second one.
+
+In the page, click *Use the sample video* (or *Use my camera*), then a face: nothing downloads before that. The
+first time, the models download with progress shown on the page, 450–750 MB depending on the device (more with
+WebNN or on the CPU), and the browser keeps them. They come from `./models` when the files are there (see
+[models/README.md](models/README.md)), and from the same public mirrors as the hosted demo otherwise.
 
 The demo has a built-in sample video, so it works without a camera, and runs the swap on three fictional,
 AI-generated faces. Pushes to `main` publish it to GitHub Pages (`.github/workflows/pages.yml`).

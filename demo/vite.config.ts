@@ -1,4 +1,4 @@
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 
@@ -15,8 +15,9 @@ export default defineConfig({
     configureServer(server) {
       server.middlewares.use('/models', (req, res, next) => {
         const file = models + decodeURIComponent((req.url ?? '').split('?')[0]).replace(/^\/+/, '').replace(/\.\./g, '');
-        if (!existsSync(file)) return next();
+        if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return next();
         res.setHeader('content-type', 'application/octet-stream');
+        if (req.method === 'HEAD') return res.end(); // the demo asks which files are here: don't read 550 MB to say yes
         createReadStream(file).pipe(res);
       });
     },

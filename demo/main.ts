@@ -1,17 +1,21 @@
 import { createFaceSwap, ISSUE_TEXT, KNOWN_SHA256, probe, type Backend, type SwapModel, type FaceSwap, type FoundFace, type IdentityView, type VideoScan } from '../src/index.ts';
 
-// Models: local files on a dev machine (see models/README.md), public mirrors elsewhere (the hosted demo).
-// ?models=https://…/ points at your own copies. Every file is checked against its SHA-256 either way.
+// Models: ?models=https://…/ points at your own copies. On a dev machine, the files in models/ are used when
+// they're there (see models/README.md), and anything missing comes from public mirrors, as on the hosted demo:
+// a fresh download runs without setup. Every file is checked against its SHA-256 either way.
 const param = new URLSearchParams(location.search).get('models');
-const local = param ?? (['localhost', '127.0.0.1'].includes(location.hostname) ? new URL('models/', location.href).href : null);
+const dev = ['localhost', '127.0.0.1'].includes(location.hostname) ? new URL('models/', location.href).href : null;
+// A dev server that answers every path with its page says 200 for a missing file, hence the content type.
+const has = (url: string) => fetch(url, { method: 'HEAD' }).then((r) => r.ok && !r.headers.get('content-type')?.startsWith('text/html'), () => false);
+const at = async (file: string, mirror: string) => param ? param + file : dev && (await has(dev + file)) ? dev + file : mirror;
 const HF = 'https://huggingface.co/';
 const models = {
-  landmarker: { url: local ? local + 'face_landmarker.task' : 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', sha256: KNOWN_SHA256.landmarker },
-  swapperFp16: { url: local ? local + 'inswapper_128_fp16.onnx' : HF + 'facefusion/models-3.0.0/resolve/main/inswapper_128_fp16.onnx', sha256: KNOWN_SHA256.swapperFp16 },
-  swapperFp32: { url: local ? local + 'inswapper_128.onnx' : HF + 'facefusion/models-3.0.0/resolve/main/inswapper_128.onnx', sha256: KNOWN_SHA256.swapperFp32 },
-  hyperswap: { url: local ? local + 'hyperswap_1a_256.onnx' : HF + 'facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx', sha256: KNOWN_SHA256.hyperswap },
-  arcface: { url: local ? local + 'w600k_r50.onnx' : HF + 'public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx', sha256: KNOWN_SHA256.arcface },
-  segmenter: { url: local ? local + 'selfie_multiclass_256x256.tflite' : 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite', sha256: KNOWN_SHA256.segmenter },
+  landmarker: { url: await at('face_landmarker.task', 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'), sha256: KNOWN_SHA256.landmarker },
+  swapperFp16: { url: await at('inswapper_128_fp16.onnx', HF + 'facefusion/models-3.0.0/resolve/main/inswapper_128_fp16.onnx'), sha256: KNOWN_SHA256.swapperFp16 },
+  swapperFp32: { url: await at('inswapper_128.onnx', HF + 'facefusion/models-3.0.0/resolve/main/inswapper_128.onnx'), sha256: KNOWN_SHA256.swapperFp32 },
+  hyperswap: { url: await at('hyperswap_1a_256.onnx', HF + 'facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx'), sha256: KNOWN_SHA256.hyperswap },
+  arcface: { url: await at('w600k_r50.onnx', HF + 'public-data/insightface/resolve/main/models/buffalo_l/w600k_r50.onnx'), sha256: KNOWN_SHA256.arcface },
+  segmenter: { url: await at('selfie_multiclass_256x256.tflite', 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite'), sha256: KNOWN_SHA256.segmenter },
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;

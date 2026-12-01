@@ -38,7 +38,7 @@
   "scripts": {
     "build": "rm -rf dist && tsup",
     "test": "node --test src/*.test.ts",
-    "demo": "vite demo --port 5180",
+    "demo": "vite demo --port 5180 --open",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
